@@ -99,6 +99,7 @@ const shapes={
  triangle:['Треугольник','M50 0L100 100H0Z'],right:['Прямоугольный','M0 0L100 100H0Z'],
  rect:['Прямоугольник','M0 0H100V100H0Z'],square:['Квадрат','M0 0H100V100H0Z'],
  diamond:['Ромб','M50 0L100 50 50 100 0 50Z'],trapezoid:['Трапеция','M24 0H76L100 100H0Z'],
+ parallelogram:['Параллелограмм','M26 0L100 0 74 100 0 100Z'],
  pentagon:['Пятиугольник','M50 0L100 38 81 100 19 100 0 38Z'],
  hexagon:['Шестиугольник','M25 0H75L100 50 75 100H25L0 50Z'],
  octagon:['Восьмиугольник','M29 0H71L100 29V71L71 100H29L0 71V29Z'],
@@ -106,6 +107,7 @@ const shapes={
  ellipse:['Эллипс','M0 50A50 50 0 1 0 100 50A50 50 0 1 0 0 50Z'],
  angle:['Угол','M100 0L0 100H100M25 100A25 25 0 0 0 18 82'],
  cube:['Куб','M0 26H74V100H0ZM0 26L26 0H100V74L74 100M74 26L100 0M26 0V74L0 100M26 74H100'],
+ parallelepiped:['Параллелепипед','M0 29H80V100H0ZM0 29L20 0H100V71L80 100M80 29L100 0','M0 100L20 71H100M20 71V0'],
  pyramid:['Пирамида','M50 0L0 100H73L100 73 50 0 73 100M0 100L25 73H100M25 73L50 0'],
  line:['Отрезок','M0 0L100 100'],arrow:['Стрелка','M0 0L100 100M65 100H100V65']
 };
@@ -136,7 +138,13 @@ function render(c,o,images,draw){
   c.globalAlpha=t==='marker'?.32:1;c.beginPath();c.moveTo(o.points[0].x,o.points[0].y);for(let p of o.points)c.lineTo(p.x,p.y);
   if(o.points.length===1)c.lineTo(o.points[0].x+.01,o.points[0].y);c.stroke()
  }else if(Object.hasOwn(shapes,t)){
-  let path=new Path2D();path.addPath(new Path2D(shapes[t][1]),new DOMMatrix([w/100,0,0,h/100,x,y]));c.stroke(path)
+  let [,visible,hidden]=shapes[t],matrix=new DOMMatrix([w/100,0,0,h/100,x,y]);
+  function edges(d){let path=new Path2D();path.addPath(new Path2D(d),matrix);c.stroke(path)}
+  edges(visible);
+  if(hidden){
+   const dash=Math.max(o.width*1.5,Math.min(8,Math.min(Math.abs(w),Math.abs(h))*.055));
+   c.setLineDash([dash,dash]);edges(hidden)
+  }
  }else if(t==='image'){
   let im=images.get(o.src);
   if(!im){im=new Image();im.onload=draw;im.src=o.src;images.set(o.src,im)}
@@ -297,7 +305,10 @@ async function openBoard(s,demo=false){
  on('minus',()=>zoom(z/1.25));on('plus',()=>zoom(z*1.25));on('zoom',()=>zoom(1));on('fit',fit);
  for(let id of ['pen','marker','select','erase','pan','text'])on(id,()=>pick(id));
  on('shapes',()=>{
-  modal('Фигуры','<div class="shapes">'+Object.entries(shapes).map(([t,[label,path]])=>button('shape'+t,'<svg viewBox="-5 -5 110 110" fill="none" stroke="currentColor" stroke-width="6" stroke-linejoin="round"><path d="'+path+'"/></svg>'+label)).join('')+'</div><p>Выберите фигуру. Нажмите на доску или потяните от одного угла до другого.</p>');
+  modal('Фигуры','<div class="shapes">'+Object.entries(shapes).map(([t,[label,path,hidden]])=>{
+   const wide=t==='parallelogram'||t==='parallelepiped';
+   return button('shape'+t,'<svg viewBox="-5 -5 110 110" '+(wide?'preserveAspectRatio="none" style="height:23px;margin-block:4.5px"':'')+' fill="none" stroke="currentColor" stroke-width="6" stroke-linejoin="round"><path d="'+path+'"/>'+(hidden?'<path stroke-dasharray="10 8" d="'+hidden+'"/>':'')+'</svg>'+label)
+  }).join('')+'</div><p>Выберите фигуру. Нажмите на доску или потяните от одного угла до другого.</p>');
   for(let t in shapes)on('shape'+t,()=>{dlg.close();pick(t)})
  });
  function state(a){return entry(a.id,items.get(a.id)?.v||null)}
@@ -511,7 +522,13 @@ async function openBoard(s,demo=false){
  });
  function sizeShape(o,p){
   let dx=p.x-o.x,dy=p.y-o.y;
-  if(Math.hypot(dx,dy)*z<6){dx=124/z;dy=(['rect','ellipse'].includes(o.type)?76:o.type==='hexagon'?107:124)/z}
+  const wide=o.type==='parallelogram'||o.type==='parallelepiped';
+  if(Math.hypot(dx,dy)*z<6){
+   dx=(wide?168:124)/z;dy=(wide?96:['rect','ellipse'].includes(o.type)?76:o.type==='hexagon'?107:124)/z
+  }else if(wide){
+   if(Math.abs(dx)*z<4)dx=Math.abs(dy)*1.75;
+   else if(Math.abs(dy)*z<4)dy=Math.abs(dx)/1.75
+  }
   if(o.type==='circle'||o.type==='square') {let size=Math.max(Math.abs(dx),Math.abs(dy));dx=size*(Math.sign(dx)||1);dy=size*(Math.sign(dy)||1)}
   if(o.type==='hexagon'){let size=Math.max(Math.abs(dx),Math.abs(dy)*2/Math.sqrt(3));dx=size*(Math.sign(dx)||1);dy=size*Math.sqrt(3)/2*(Math.sign(dy)||1)}
   if(!['line','arrow'].includes(o.type)){if(Math.abs(dx)*z<4)dx=Math.abs(dy);if(Math.abs(dy)*z<4)dy=Math.abs(dx)}
