@@ -137,8 +137,8 @@ end $$;
 revoke all on function axiom_board.handle(text,text,jsonb) from public,anon,authenticated;
 grant usage on schema axiom_board to anon;
 grant execute on function axiom_board.handle(text,text,jsonb) to anon;
-create function public.desk_board(k text,op text,p jsonb) returns jsonb language sql security invoker set search_path=''
-as $$ select axiom_board.handle(k,op,p) $$;
+create or replace function public.desk_board(k text,op text,p jsonb) returns jsonb language sql security invoker set search_path=''
+as $$ select case when op='check' then jsonb_build_object('online',has_function_privilege(current_user,'axiom_board.handle(text,text,jsonb)','execute') and has_schema_privilege(current_user,'axiom_board','usage')) else axiom_board.handle(k,op,p) end $$;
 revoke all on function public.desk_board(text,text,jsonb) from public,anon,authenticated;
 grant execute on function public.desk_board(text,text,jsonb) to anon;
 notify pgrst,'reload schema';

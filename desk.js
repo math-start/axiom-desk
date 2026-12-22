@@ -9,7 +9,8 @@ const keyName='axiomDeskTeacherV1', url=location.origin+location.pathname;
 let k='',data,selected,archived=false,room=null,timer;
 const params=new URLSearchParams(location.hash.slice(1));
 let guest=params.has('join'), invite=params.get('join'), studentToken=params.get('access');
-if(guest){history.replaceState(null,'',url+'#join='+encodeURIComponent(invite));if(studentToken)sessionStorage.setItem('p:'+invite,studentToken)}
+if(guest){history.replaceState(null,'',url+'#join='+encodeURIComponent(invite));try{if(validInvite())sessionStorage.setItem('p:'+invite,studentToken)}catch{}}
+function validInvite(){return /^[a-f0-9-]{36}$/.test(invite)&&/^[a-f0-9]{64}$/.test(studentToken)}
 const valid=s=>/^[a-f0-9]{64}$/.test(s);
 const toast=s=>{let el=$('toast');el.textContent=s;el.hidden=false;clearTimeout(timer);timer=setTimeout(()=>el.hidden=true,3200)};
 const messages={denied:'Доступ закрыт. Проверьте ключ или попросите новую ссылку.',quota:'Достигнут лимит. Для большой доски начните новую страницу.',invalid:'Проверьте размер и формат данных.',readonly:'Преподаватель включил просмотр.',protected:'Этот объект принадлежит преподавателю.'};
@@ -35,9 +36,11 @@ function modal(title,body,save,ok='Сохранить'){
 }
 function required(id){let s=$(id).value.trim();if(!s)throw Error('Заполните поле.');return s}
 async function copy(id){let el=$(id);el.select();try{await navigator.clipboard.writeText(el.value);$('error').style.color='#137153';$('error').textContent='Скопировано'}catch{$('error').textContent='Выделено. Выберите «Копировать».'}}
-const art='<svg class="art" viewBox="0 0 450 435" aria-hidden="true"><defs><pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse"><path d="M22 0H0V22" fill="none" stroke="#d3deef"/></pattern></defs><rect width="450" height="435" fill="#eaf1ff"/><rect width="450" height="435" fill="url(#grid)"/><g stroke-linejoin="round" stroke-width="4"><path d="M63 253L171 65 288 253Z" fill="#ffffffb0" stroke="#243754"/><path d="M171 65V253" stroke="#e04643" stroke-dasharray="7 7"/><path d="M171 235h18v18" stroke="#e04643" fill="none"/><path d="M95 253A32 32 0 0 0 79 225" stroke="#2965dc" fill="none"/><path d="M329 158l-53-31V67l53-30 53 30v60Z" stroke="#285bd9" fill="#bfdbff"/><circle cx="340" cy="315" r="64" stroke="#cd3337" fill="#ffdad5"/><path d="M340 315l45-45" stroke="#cd3337"/><circle cx="340" cy="315" r="4" fill="#cd3337"/></g><g font-family="Georgia,serif" font-size="24" font-style="italic" fill="#233859"><text x="40" y="273">A</text><text x="162" y="51">B</text><text x="286" y="273">C</text><text x="145" y="181" fill="#cd3337">h</text><text x="100" y="236" fill="#215bd6">α</text><text x="347" y="284">r</text></g><g transform="rotate(-6 140 340)"><rect x="38" y="303" width="196" height="76" rx="14" fill="#fff"/><text x="63" y="352" font-family="Georgia" font-style="italic" font-size="32" fill="#203653">S = ½ a · h</text></g></svg>';
+const art='<svg class="art" viewBox="0 0 450 435" aria-hidden="true"><defs><pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse"><path d="M22 0H0V22" fill="none" stroke="#d3deef"/></pattern></defs><rect width="450" height="435" fill="#eaf1ff"/><rect width="450" height="435" fill="url(#grid)"/><g stroke-linejoin="round" stroke-width="4"><path d="M63 253L171 65 288 253Z" fill="#ffffffb0" stroke="#243754"/><path d="M171 65V253" stroke="#e04643" stroke-dasharray="7 7"/><path d="M171 235h18v18" stroke="#e04643" fill="none"/><path d="M95 253A32 32 0 0 0 79 225" stroke="#2965dc" fill="none"/><path d="M329 158l-53-31V67l53-30 53 30v60Z" stroke="#285bd9" fill="#bfdbff"/><circle cx="352" cy="329" r="64" stroke="#cd3337" fill="#ffdad5"/><path d="M352 329l45-45" stroke="#cd3337"/><circle cx="352" cy="329" r="4" fill="#cd3337"/></g><g font-family="Georgia,serif" font-size="24" font-style="italic" fill="#233859"><text x="40" y="273">A</text><text x="162" y="51">B</text><text x="286" y="273">C</text><text x="145" y="181" fill="#cd3337">h</text><text x="100" y="236" fill="#215bd6">α</text><text x="359" y="298">r</text></g><g transform="rotate(-6 140 340)"><rect x="38" y="303" width="196" height="76" rx="14" fill="#fff"/><text x="63" y="352" font-family="Georgia" font-style="italic" font-size="32" fill="#203653">S = ½ a · h</text></g></svg>';
 function start(msg=''){
- app.innerHTML='<header class="top">'+brand+'<span class="tag">Онлайн-доска</span></header><div class="start"><div>'+art+'</div><section class="panel stack"><div class="over">Для преподавателя</div><h1>Ваш кабинет</h1><p>Ученики, доски и домашние задания в одном месте. Для урока отправьте ученику ссылку на его доску.</p>'+button('new','Создать кабинет','primary wide')+button('enter','Войти по ключу','wide')+button('demo','Попробовать доску без входа →','ghost')+'<div id="loginErr" class="error">'+esc(msg)+'</div><small>Если вы ученик, откройте ссылку от преподавателя.</small></section></div>';
+ app.innerHTML='<header class="top">'+brand+'<span class="tag" id="health" role="status">Проверяем связь…</span></header><div class="start"><div>'+art+'</div><section class="panel stack"><div class="over">Для преподавателя</div><h1>Ваш кабинет</h1><p>Ученики, доски и домашние задания в одном месте. Для урока отправьте ученику ссылку на его доску.</p>'+button('new','Создать кабинет','primary wide')+button('enter','Войти по ключу','wide')+button('demo','Попробовать доску без входа →','ghost')+'<div id="loginErr" class="error">'+esc(msg)+'</div><small>Если вы ученик, откройте ссылку от преподавателя.</small></section></div>';
+ const health=$('health');
+ call('check',{},null).then(v=>{if(!v.online)throw Error();health.className='tag green';health.textContent='● Сервер доступен'}).catch(()=>{health.className='tag warn';health.textContent='Нет связи · пробная доска доступна'});
  on('new',()=>{modal('Новый кабинет',field('name','Как назвать кабинет?','Мои занятия')+'<p class="hint">Для входа вы получите личный ключ. Сохраните его в надёжном месте.</p>',async()=>{
   let title=required('name'),secret=random();await call('create',{title},secret);k=secret;remember();dlg.close();showKey();await home()
  },'Создать и получить ключ')});
@@ -220,12 +223,12 @@ async function openBoard(s,demo=false){
    items.set(a.id,{...a,teacher:old?.teacher??teacher,pos:old?.pos??1e12+(++seq)});
    if(!demo)pending.set(a.id,a)
   }
-  let saved=persist();status(demo?(saved?'Сохранено в браузере':'Нет места · экспортируйте доску'):'Сохраняю…',!saved);draw();if(!demo)schedule(75)
+  let saved=persist();status(demo?(saved?'Сохранено в браузере':'Нет места · экспортируйте доску'):'Сохраняю…',!saved);draw();if(!demo&&!flush){flush=setTimeout(()=>{flush=null;schedule(0)},90)}
  }
  function add(v){let id=crypto.randomUUID();apply([entry(id,v)]);return id}
  function undo(){let a=history.pop();if(a){apply(a.before,false);redo.push(a);sel=null}}
  function forward(){let a=redo.pop();if(a){apply(a.after,false);history.push(a)}}
- on('undo',undo);on('redo',forward);
+ $('undo').title='Отменить';$('redo').title='Повторить';on('undo',undo);on('redo',forward);
  function transform(o,dx,dy,f=1){
   let [l,t]=bounds(o);let shift=p=>({x:l+(p.x-l)*f+dx,y:t+(p.y-t)*f+dy});
   return o.points?{...o,points:o.points.map(shift)}:{...o,...shift(o),w:o.w*f,h:o.h*f}
@@ -348,14 +351,14 @@ async function openBoard(s,demo=false){
   on('export',()=>{exportFile();dlg.close()});on('import',()=>$('json').click());on('full',async()=>{dlg.close();if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen()});
   on('clear',()=>{if(confirm('Убрать все объекты с этой доски?')){apply(objects().map(a=>entry(a.id,null)));dlg.close()}})
  });
- let timeout;
+ let timeout,flush;
  function schedule(ms){if(!live()||demo)return;clearTimeout(timeout);timeout=setTimeout(sync,ms)}
  function close(){
-  r.active=false;room=null;clearTimeout(timeout);observer.disconnect();document.onkeydown=document.onkeyup=document.onpaste=null;window.onbeforeunload=null;if(dlg.open)dlg.close()
+  r.active=false;room=null;clearTimeout(timeout);clearTimeout(flush);observer.disconnect();document.onkeydown=document.onkeyup=document.onpaste=null;window.onbeforeunload=null;if(dlg.open)dlg.close()
  }
  async function leave(){
   if(pending.size&&!confirm('Есть несохранённые изменения. Скачать копию и выйти?'))return;
-  if(pending.size)exportFile();close();if(guest){sessionStorage.removeItem('p:'+invite);history.replaceState(null,'',url);location.reload()}else if(demo)start();else{renderHome(data);await home()}
+  if(pending.size)exportFile();close();if(guest){sessionStorage.removeItem('p:'+invite);history.replaceState(null,'',url);app.innerHTML='<div class="wrap"><div class="panel stack">'+brand+'<h2>Вы вышли с доски</h2><p>Чтобы вернуться, откройте ссылку преподавателя.</p></div></div>'}else if(demo)start();else{renderHome(data);await home()}
  }
  on('back',leave);
  window.onbeforeunload=e=>{if(pending.size){e.preventDefault();e.returnValue=''}};
@@ -384,7 +387,7 @@ async function openBoard(s,demo=false){
    $('topic').textContent=s.title=res.title;s.homework=res.homework;
    res.changes.forEach(merge);rev=res.rev;
    if(initial&&rev===res.end){
-    initial=false;
+    initial=false;$('more').disabled=false;
     try{let saved=JSON.parse(sessionStorage.getItem(saveId)||'[]');
      if(saved.length&&mode!=='view')apply(saved.filter(a=>teacher||!items.get(a.id)?.teacher),false)
     }catch{}
@@ -405,6 +408,7 @@ async function openBoard(s,demo=false){
    else{status(e.code==='quota'?'Лимит · сохраните JSON':pending.size?'Не сохранено · повторяю':'Нет связи · повторяю',true);ms=5000;if(e.code)toast(e.message)}
   }finally{busy=false;schedule(ms)}
  }
+ if(!demo){$('tools').hidden=$('palette').hidden=true;$('more').disabled=true}
  if(demo){initial=false;try{for(let a of JSON.parse(localStorage.getItem(demoId)||'[]'))merge(a)}catch{}status('Только в этом браузере');pick('pen');requestAnimationFrame(()=>{if(live())fit()})}
  else await sync()
 }
