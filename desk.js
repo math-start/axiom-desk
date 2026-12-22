@@ -120,7 +120,7 @@ function clean(o){
   if(!Array.isArray(o.points)||!o.points.length||o.points.length>16000)return null;
   z.points=o.points.map(p=>({x:clamp(+p?.x||0,-1e7,1e7),y:clamp(+p?.y||0,-1e7,1e7)}))
  }
- if(z.type==='image'){if(typeof o.src!=='string'||!/^data:image\/(jpeg|png|webp);base64,/.test(o.src)||o.src.length>680000)return null;z.src=o.src}
+ if(z.type==='image'){if(typeof o.src!=='string'||!/^data:image\/(jpeg|png|webp);base64,/.test(o.src)||o.src.length>680000)return null;z.src=o.src;z.fixed=o.fixed===true}
  for(let a of ['text','bottom'])z[a]=String(o[a]??'').slice(0,1200);
  return z
 }
@@ -158,13 +158,98 @@ function render(c,o,images,draw){
 }
 const icons={pen:'M4 20l5-1L21 7l-4-4L5 15Z M14 6l4 4',select:'M5 3l15 10-7 1-4 7Z',pan:'M7 12V6a1.5 1.5 0 0 1 3 0v5-8a1.5 1.5 0 0 1 3 0v8-6a1.5 1.5 0 0 1 3 0v7-4a1.5 1.5 0 0 1 3 0v8q-1 6-7 6t-9-9q0-3 4 1Z',shapes:'M8 3l7 12H1ZM13 10h9v11H11v-6',erase:'M3 14L14 3l7 7-11 11H9ZM8 9l7 7M10 21h11',marker:'M3 21h8M5 17l3-4 4 4-4 3ZM7 12l9-10 6 6-9 10Z'};
 const icon=id=>icons[id]?'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="1.8"><path d="'+icons[id]+'"/></svg>':'';
+// Read drag and clipboard data synchronously during the browser event.
+const imageType=t=>/^image\/(?!svg|x-icon)/i.test(t||'');
+const imageFile=f=>imageType(f.type)||(!f.type&&/\.(png|jpe?g|gif|webp|avif|bmp|heic|heif|tiff?)$/i.test(f.name||''));
+function attachments(dt){
+ const files=Array.from(dt.files||[]);
+ if(!files.length)for(const item of Array.from(dt.items||[])){
+  if(item.kind==='file'){let f=item.getAsFile();if(f)files.push(f)}
+ }
+ if(files.length)return {files};
+ const html=dt.getData?.('text/html')||'';
+ // Never load arbitrary pasted URLs. Embedded PNG/JPEG/WebP data is decoded locally.
+ if(html&&html.length<28000000){
+  const found=html.match(/<img\b[^>]*?\s+src=["'](data:image\/(?:jpeg|png|webp);base64,[a-z0-9+/=]+)["']/i);
+  if(found)try{
+   let raw=atob(found[1].split(',')[1]),bytes=new Uint8Array(raw.length);
+   for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+   return {files:[new Blob([bytes],{type:found[1].slice(5,found[1].indexOf(';'))})]}
+  }catch{}
+ }
+ return {files:[],text:dt.getData?.('text/plain')||'',link:/<img\b/i.test(html)||!!dt.getData?.('text/uri-list')}
+}
+async function decodePhoto(file){
+ if(!imageFile(file))throw Error('Нужна картинка. Из PDF можно скопировать снимок нужной области.');
+ if(file.size>20000000)throw Error('Выберите картинку до 20 МБ.');
+ if(typeof createImageBitmap==='function'){
+  try{return await createImageBitmap(file)}catch{}
+ }
+ let u=URL.createObjectURL(file);
+ try{let im=new Image();im.src=u;await im.decode();return im}
+ catch{throw Error('Не удалось открыть изображение. Попробуйте PNG, JPEG или скриншот.')}
+ finally{URL.revokeObjectURL(u)}
+}
+function compressPhoto(img,x=0,y=0,iw=img.width,ih=img.height){
+ if(!(iw>0&&ih>0))throw Error('Не удалось определить размер.');
+ const tmp=document.createElement('canvas'),g=tmp.getContext('2d');
+ let ratio=Math.min(1,2100/Math.max(iw,ih)),src;
+ for(let step=0;step<12;step++){
+  tmp.width=Math.max(1,Math.round(iw*ratio));tmp.height=Math.max(1,Math.round(ih*ratio));
+  g.imageSmoothingQuality='high';
+  g.drawImage(img,x,y,iw,ih,0,0,tmp.width,tmp.height);
+  // Lossless for worksheets and glyphs, then WebP or JPEG for photographs.
+  if(!step){
+   src=tmp.toDataURL('image/png');
+   if(src.length<300000&&src.startsWith('data:image/png;'))break
+  }
+  src=tmp.toDataURL('image/webp',.9);
+  if(!src.startsWith('data:image/webp;')){
+   g.globalCompositeOperation='destination-over';g.fillStyle='white';g.fillRect(0,0,tmp.width,tmp.height);
+   src=tmp.toDataURL('image/jpeg',.9)
+  }
+  if(src.length<=605000&&src.startsWith('data:image/'))break;
+  ratio*=.78
+ }
+ if(!src?.startsWith('data:image/')||src.length>605000)throw Error('Изображение слишком велико. Попробуйте вырезать нужную часть.');
+ return {src,w:tmp.width,h:tmp.height}
+}
+function gridPhotos(list,point,w,h,z){
+ const cols=Math.min(list.length,Math.max(1,Math.ceil(Math.sqrt(list.length*(w>h?1:.6))))),rows=Math.ceil(list.length/cols);
+ const gap=14/z,cw=Math.max(60,Math.min(720,(w*.88-14*(cols-1))/cols))/z,ch=Math.max(50,(h*.72-14*(rows-1))/rows)/z;
+ return list.map((a,i)=>{
+  let f=Math.min(cw/a.w,ch/a.h,Math.max(1,190/Math.max(a.w,a.h))/z);
+  let width=a.w*f,height=a.h*f;
+  return {type:'image',src:a.src,w:width,h:height,width:1,color:'#1b2b45',
+   x:point.x+(i%cols-(cols-1)/2)*(cw+gap)-width/2,
+   y:point.y+(Math.floor(i/cols)-(rows-1)/2)*(ch+gap)-height/2}
+ })
+}
+// Teacher-only, explicit saves. Never copy a student's uploads into a shared gallery.
+async function materialStore(owner,work,write=false){
+ if(!window.indexedDB)throw Error('Браузер не разрешает локальное хранение.');
+ const scope=hex(await crypto.subtle.digest('SHA-256',new TextEncoder().encode('AXIOM materials/'+owner)));
+ return new Promise((resolve,reject)=>{
+  const req=indexedDB.open('axiom.desk.materials',1);
+  req.onupgradeneeded=()=>req.result.createObjectStore('pictures',{keyPath:'id'}).createIndex('scope','scope');
+  req.onerror=()=>reject(Error('Не удалось открыть материалы в этом браузере.'));
+  req.onsuccess=()=>{
+   const db=req.result,tx=db.transaction('pictures',write?'readwrite':'readonly');
+   const result=work(tx.objectStore('pictures'),scope);
+   tx.oncomplete=()=>{db.close();resolve(result.result)};
+   tx.onabort=()=>{db.close();reject(Error('Проверьте свободное место в браузере.'))}
+  }
+ })
+}
+
+
 async function openBoard(s,demo=false){
  const r=room={s,demo,active:true},teacher=!guest;
  let mode=teacher?'teacher':'view',rev=0,grid='grid',z=1,tx=0,ty=0,w=1,h=1,tool='pen',color=colors[0],width=3,focus,initial=true,busy=false,
  drag=null,sel=null,frame,seq=0,pinch=null,space=false,history=[],redo=[],pending=new Map(),items=new Map(),images=new Map(),pointers=new Map();
  let sheetId=s.id,saveId='pending:'+sheetId+':'+(teacher?'owner':'guest'),demoId='axiomBoardTest';
  const live=()=>room===r&&r.active;
- app.innerHTML='<div class="board"><header class="top">'+button('back',guest?'Закрыть':'‹ Назад','ghost')+'<div class="grow"><b id="topic">'+esc(s.title)+'</b><small id="state" role="status">Загрузка…</small></div><div class="row">'+(demo?'<span class="tag">На устройстве</span>':teacher?button('focus','Показать ученику','hideSm')+button('share','Подключить','primary'):button('hw','Задание'))+button('more','Меню')+'</div></header><div id="view" class="view" hidden>Только просмотр · Можно двигаться по доске</div><div id="tools" class="tools">'+Object.entries({pen:'Перо',shapes:'Фигуры',erase:'Ластик',select:'Выбор',pan:'Рука',text:'Текст',math:'√ Формулы',marker:'Маркер',image:'＋ Фото'}).map(([id,t])=>button(id,icon(id)+t)).join('')+'</div><div class="palette" id="palette">'+button('undo','↶','ghost')+button('redo','↷','ghost')+'<div class="splitter"></div>'+colors.map((v,i)=>'<button aria-label="'+v+'" id="c'+i+'" class="swatch" style="background:'+v+'"></button>').join('')+'<input type="color" aria-label="Свой цвет" id="color"><select id="size" aria-label="Толщина">'+[1,2,3,5,8,12].map(i=>'<option>'+i+' px</option>').join('')+'</select><div class="splitter"></div><small id="guide" style="white-space:nowrap"></small></div><div class="canvas"><canvas id="cv"></canvas><div class="float">'+button('minus','−')+button('zoom','100%')+button('plus','＋')+button('fit','Вся доска')+'<select id="grid" aria-label="Фон"><option value="grid">Клетка</option><option value="dots">Точки</option><option value="white">Лист</option><option value="black">Тёмный</option></select></div><div id="selection" class="float right" hidden>'+button('sm','−')+button('lg','＋')+button('dup','Копия')+button('del','Удалить','warn')+'</div></div></div><input hidden type="file" id="photo" accept="image/*"><input hidden type="file" id="json" accept=".json">';
+ app.innerHTML='<div class="board"><header class="top">'+button('back',guest?'Закрыть':'‹ Назад','ghost')+'<div class="grow"><b id="topic">'+esc(s.title)+'</b><small id="state" role="status">Загрузка…</small></div><div class="row">'+(demo?'<span class="tag">На устройстве</span>':teacher?button('focus','Показать ученику','hideSm')+button('share','Подключить','primary'):button('hw','Задание'))+button('more','Меню')+'</div></header><div id="view" class="view" hidden>Только просмотр · Можно двигаться по доске</div><div id="tools" class="tools">'+Object.entries({pen:'Перо',shapes:'Фигуры',paste:'＋ Вставить',erase:'Ластик',select:'Выбор',pan:'Рука',text:'Текст',math:'√ Формулы',marker:'Маркер',image:'Фото',...(teacher?{shelfBtn:'★ Материалы'}:{})}).map(([id,t])=>button(id,icon(id)+t)).join('')+'</div><div class="palette" id="palette">'+button('undo','↶','ghost')+button('redo','↷','ghost')+'<div class="splitter"></div>'+colors.map((v,i)=>'<button aria-label="'+v+'" id="c'+i+'" class="swatch" style="background:'+v+'"></button>').join('')+'<input type="color" aria-label="Свой цвет" id="color"><select id="size" aria-label="Толщина">'+[1,2,3,5,8,12].map(i=>'<option>'+i+' px</option>').join('')+'</select><div class="splitter"></div><small id="guide" style="white-space:nowrap"></small></div><div class="canvas" id="canvasArea"><canvas id="cv"></canvas><div id="dropHint" hidden>Отпустите, чтобы добавить на доску</div><div role="status" id="loadingPhoto" hidden></div><div class="float">'+button('minus','−')+button('zoom','100%')+button('plus','＋')+button('fit','Вся доска')+'<select id="grid" aria-label="Фон"><option value="grid">Клетка</option><option value="dots">Точки</option><option value="white">Лист</option><option value="black">Тёмный</option></select></div><div id="selection" class="float right" hidden>'+button('fix','Закрепить')+button('crop','Обрезать')+(teacher?button('favorite','★ Сохранить'):'')+button('spot','Крупнее')+button('sm','−')+button('lg','＋')+button('dup','Копия')+button('del','Удалить','warn')+'</div></div></div><input hidden type="file" id="photo" multiple accept="image/*"><input hidden type="file" id="json" accept=".json">';
  const cv=$('cv'),c=cv.getContext('2d'),status=(str,warn=false)=>{if(live()){$('state').textContent=str;$('state').className=warn?'warn':''}};
  const entry=(id,v)=>({id,v}), editable=a=>a&&(teacher||(!a.teacher&&mode==='edit'));
  const objects=()=>[...items.values()].filter(a=>a.v).sort((a,b)=>a.pos-b.pos);
@@ -184,7 +269,11 @@ async function openBoard(s,demo=false){
   }
   if(drag?.o)render(c,drag.o,images,draw);
   let picked=items.get(sel);$('selection').hidden=!editable(picked)||!picked?.v;
-  if(picked?.v){let [l,t,r,b]=bounds(drag?.move?drag.o:picked.v);c.strokeStyle='#3069ec';c.lineWidth=1.5/z;c.setLineDash([6/z,3/z]);c.strokeRect(l-6/z,t-6/z,r-l+12/z,b-t+12/z);c.setLineDash([])}
+  let image=picked?.v?.type==='image',locked=image&&picked.v.fixed;
+  for(let id of ['fix','crop','favorite','spot'])if($(id))$(id).hidden=!image;
+  if(image){$('fix').textContent=locked?'Открепить':'Закрепить';$('crop').disabled=!!locked}
+  for(let id of ['sm','lg','del'])$(id).disabled=!!locked;
+  if(picked?.v){let [l,t,r,b]=bounds(drag?.move?drag.o:picked.v);c.strokeStyle=locked?'#128260':'#3069ec';c.lineWidth=1.5/z;c.setLineDash([6/z,3/z]);c.strokeRect(l-6/z,t-6/z,r-l+12/z,b-t+12/z);c.setLineDash([])}
   $('zoom').textContent=Math.round(z*100)+'%';$('undo').disabled=!history.length;$('redo').disabled=!redo.length
  }
  const observer=new ResizeObserver(()=>{let d=Math.min(2,devicePixelRatio||1);w=cv.clientWidth;h=cv.clientHeight;cv.width=w*d;cv.height=h*d;draw()});observer.observe(cv);w=cv.clientWidth;h=cv.clientHeight;
@@ -198,7 +287,7 @@ async function openBoard(s,demo=false){
  function pick(id){if(mode==='view')id='pan';tool=id;sel=null;
   for(let b of $('tools').children)b.classList.toggle('active',b.id===id||b.id==='shapes'&&Object.hasOwn(shapes,id));
   $('shapes').innerHTML=icon('shapes')+(shapes[id]?.[0]||'Фигуры');
-  $('guide').textContent=shapes[id]?'Коснитесь доски или растяните фигуру':id==='select'?'Нажмите на объект и переместите его':'Два пальца — движение и масштаб';
+  $('guide').textContent=shapes[id]?'Коснитесь доски или растяните фигуру':id==='select'?'Нажмите на объект и переместите его':'⌘V / Ctrl+V · Перетащите фото на доску';
   cv.style.cursor=id==='pan'?'grab':id==='select'?'default':'crosshair';draw()
  }
  function palette(v){color=v;$('color').value=v;colors.forEach((x,i)=>$('c'+i).classList.toggle('chosen',v===x))}
@@ -234,12 +323,13 @@ async function openBoard(s,demo=false){
   return o.points?{...o,points:o.points.map(shift)}:{...o,...shift(o),w:o.w*f,h:o.h*f}
  }
  function modify(id){let a=items.get(sel);if(!editable(a)||!a.v)return;
-  if(id==='dup')sel=add(transform(a.v,24/z,24/z));else apply([entry(sel,id==='del'?null:transform(a.v,0,0,id==='lg'?1.2:1/1.2))])
+  if(a.v.fixed&&id!=='dup')return;
+  if(id==='dup')sel=add({...transform(a.v,24/z,24/z),fixed:false});else apply([entry(sel,id==='del'?null:transform(a.v,0,0,id==='lg'?1.2:1/1.2))])
  }
  for(let id of ['sm','lg','dup','del'])on(id,()=>modify(id));
  function hit(p){
   let all=objects().reverse(),pad=9/z;
-  for(let a of all){if(!editable(a))continue;let o=a.v,[x,y,X,Y]=bounds(o),e=pad+o.width/2;
+  for(let a of all){if(!editable(a)||(tool==='erase'&&a.v?.fixed))continue;let o=a.v,[x,y,X,Y]=bounds(o),e=pad+o.width/2;
    if(p.x<x-e||p.x>X+e||p.y<y-e||p.y>Y+e)continue;
    if(o.points||['line','arrow'].includes(o.type)){
     let pts=o.points||[o,{x:o.x+o.w,y:o.y+o.h}];
@@ -254,24 +344,171 @@ async function openBoard(s,demo=false){
  const center=()=>world({x:w/2,y:(h-50)/2});
  const middle=()=>{let [a,b]=[...pointers.values()];return {x:(a.x+b.x)/2,y:(a.y+b.y)/2,d:Math.hypot(a.x-b.x,a.y-b.y)||1}};
  function insert(v){let p=center();pick('select');sel=add({...v,x:p.x-v.w/2,y:p.y-v.h/2});draw()}
- function writeText(p,t='text'){
-  modal(t==='text'?'Текст':t==='root'?'Корень':'Дробь',field('words',t==='fraction'?'Числитель':t==='root'?'Под корнем':'Текст или формула','',600,t==='text'?'area':'text')+(t==='fraction'?field('bottom','Знаменатель','',120):'')+'<div class="row">'+[...'²³√π±×÷≈≠≤≥∞∠°⊥∥αβγ'].map((a,i)=>button('sym'+i,a,'tiny')).join('')+'</div>',()=>{
+ function writeText(p,t='text',prefill=''){
+  modal(t==='text'?'Текст':t==='root'?'Корень':'Дробь',field('words',t==='fraction'?'Числитель':t==='root'?'Под корнем':'Текст или формула',prefill.slice(0,600),600,t==='text'?'area':'text')+(t==='fraction'?field('bottom','Знаменатель','',120):'')+'<div class="row">'+[...'²³√π±×÷≈≠≤≥∞∠°⊥∥αβγ'].map((a,i)=>button('sym'+i,a,'tiny')).join('')+'</div>',()=>{
    let text=required('words'),bottom=t==='fraction'?required('bottom'):'',lines=text.split('\n'),font=(19+width*2)/z;
    c.font=font+'px Arial';let v={type:t,text,bottom,color,width,w:Math.max(...[...lines,bottom].map(a=>c.measureText(a).width))+font,h:font*(t==='fraction'?2.6:1.28*lines.length)};
    dlg.close();if(p){add({...v,...p});pick('select')}else insert(v)
   },'Добавить');
-  let target=$('words');target.focus();if($('bottom')){$('bottom').onfocus=()=>target=$('bottom');$('words').onfocus=()=>target=$('words')}
+  if(prefill.length>600)$('error').textContent='Вставлены первые 600 символов.';let target=$('words');target.focus();if($('bottom')){$('bottom').onfocus=()=>target=$('bottom');$('words').onfocus=()=>target=$('words')}
   ;[...'²³√π±×÷≈≠≤≥∞∠°⊥∥αβγ'].forEach((a,i)=>on('sym'+i,()=>{target.setRangeText(a,target.selectionStart,target.selectionEnd,'end');target.focus()}))
  }
  on('math',()=>{let f=['x','x²','sin x','1/x'];modal('Математика','<div class="row">'+button('frac','Дробь')+button('sqrt','√ Корень')+button('formula','Символы')+'</div><br><h3>График функции</h3><div class="row">'+f.map((a,i)=>button('graph'+i,'y = '+a)).join('')+'</div>');on('frac',()=>writeText(null,'fraction'));on('sqrt',()=>writeText(null,'root'));on('formula',()=>writeText());f.forEach((text,i)=>on('graph'+i,()=>{dlg.close();let width0=Math.min(w*.8,h,400)/z;insert({type:'graph',text,w:width0,h:width0*.75,color,width})}))});
- async function photo(file){
-  if(!file||mode==='view'||file.size>20000000)throw Error('Выберите фото до 20 МБ.');
-  let img=await createImageBitmap(file),tmp=document.createElement('canvas'),ratio=Math.min(1,1500/Math.max(img.width,img.height)),src;
-  do{tmp.width=Math.max(1,img.width*ratio);tmp.height=Math.max(1,img.height*ratio);let g=tmp.getContext('2d');g.fillStyle='white';g.fillRect(0,0,tmp.width,tmp.height);g.drawImage(img,0,0,tmp.width,tmp.height);src=tmp.toDataURL('image/jpeg',.84);ratio*=.76}while(src.length>610000);
-  img.close();let size=Math.min(w*.8,600,(h*.7)*tmp.width/tmp.height)/z;if(live())insert({type:'image',src,w:size,h:size*tmp.height/tmp.width,color,width})
+ const canAdd=()=>live()&&!initial&&mode!=='view';
+ const shortcut=/Mac|iPhone|iPad/.test(navigator.platform||'')?'⌘V':'Ctrl+V';
+ const area=$('canvasArea'),hint=$('dropHint');
+ const libraryOwner=demo?'sample':k;
+ let receiving=false;
+ function insertPhotos(list,point){
+  if(!canAdd()||!list.length)return;
+  const stack=gridPhotos(list,point||center(),w,h,z);
+  if(point){
+   let left=Math.min(...stack.map(v=>v.x)),right=Math.max(...stack.map(v=>v.x+v.w));
+   let top=Math.min(...stack.map(v=>v.y)),bottom=Math.max(...stack.map(v=>v.y+v.h));
+   let dx=Math.max(0,world({x:8,y:0}).x-left)+Math.min(0,world({x:w-8,y:0}).x-right);
+   let dy=Math.max(0,world({x:0,y:8}).y-top)+Math.min(0,world({x:0,y:h-62}).y-bottom);
+   for(let v of stack){v.x+=dx;v.y+=dy}
+  }
+  if(!point&&stack.length===1){
+   // Offset repeated pastes so the previous sheet remains reachable.
+   let l=stack[0];
+   for(let i=0;i<5&&objects().some(a=>a.v.type==='image'&&Math.abs(l.x-a.v.x)*z<5&&Math.abs(l.y-a.v.y)*z<5);i++){l.x+=18/z;l.y+=18/z}
+  }
+  let changes=stack.map(a=>entry(crypto.randomUUID(),a));
+  pick('select');apply(changes);sel=changes[0].id;draw()
  }
- on('image',()=>$('photo').click());$('photo').onchange=e=>{photo(e.target.files[0]).catch(err);e.target.value=''};
- document.onpaste=e=>{if(!dlg.open&&e.clipboardData.files[0]&&mode!=='view')photo(e.clipboardData.files[0]).catch(err)};
+ function failMedia(msg){
+  if(!live())return;
+  if(dlg.open)$('error').textContent=msg;else toast(msg)
+ }
+ async function receive({files=[],text='',link=false},point){
+  if(receiving){toast('Завершаю предыдущую вставку. Повторите через секунду.');return}
+  if(!canAdd()||(dlg.open&&!$('insertPane')))return;
+  if(!files.length){
+   text=text.trim();
+   if(link||/^https?:\/\//i.test(text))return failMedia('В буфере ссылка. Выберите «Скопировать изображение» или сделайте скриншот.');
+   if(text&&!valid(text)&&!text.includes('&access=')){writeText(point,'text',text);return}
+   return failMedia('Скопируйте изображение и нажмите '+shortcut)
+  }
+  if($('insertPane')&&dlg.open)dlg.close();
+  receiving=true;let list=[],failure='';
+  try{
+   for(let file of files.slice(0,12)){
+    if(!canAdd()||dlg.open)return;
+    $('loadingPhoto').hidden=false;$('loadingPhoto').textContent='Готовлю изображения · '+(list.length+1)+' / '+Math.min(files.length,12);
+    let im;
+    try{im=await decodePhoto(file);list.push(compressPhoto(im))}
+    catch(e){failure=e.message}finally{im?.close?.()}
+   }
+   if(!canAdd()||dlg.open)return;
+   insertPhotos(list,point);
+   if(!list.length)failMedia(failure||'Выберите изображение.');
+   else if(list.length<files.length)toast('Добавлено '+list.length+' из '+files.length+'. До 12 изображений за раз, каждое до 20 МБ.');
+   else toast(list.length>1?'Добавлено изображений · '+list.length:'Готово. Перетащите картинку или закрепите её.')
+  }finally{receiving=false;if(live())$('loadingPhoto').hidden=true}
+ }
+ async function pasteButton(){
+  try{
+   if(!navigator.clipboard?.read)throw Error();
+   const clips=await navigator.clipboard.read(),files=[];let text='';
+   for(const a of clips.slice(0,12)){
+    const type=a.types.find(imageType);
+    if(type)files.push(await a.getType(type));
+    else if(a.types.includes('text/plain'))text=await (await a.getType('text/plain')).text()
+   }
+   if(live()&&dlg.open&&$('insertPane'))await receive({files,text})
+  }catch{failMedia('Нажмите '+shortcut+' на доске или выберите файл.')}
+ }
+ function mediaMenu(){
+  modal('Вставить на доску','<section id="insertPane" class="stack"><div class="pasteTip"><kbd>'+shortcut+'</kbd><strong>Вставьте картинку или текст</strong><small>Можно перетащить до 12 изображений на доску. Чтобы взять фрагмент PDF на Mac, нажмите ⌃ ⇧ ⌘ 4 и выделите область.</small></div>'+button('buffer','Вставить из буфера','primary wide')+button('choose','Выбрать фотографии или файлы','wide')+(teacher?button('openShelf','★ Мои материалы','wide'):'')+'<small>PNG, JPEG, WebP и другие изображения, которые открывает браузер. До 20 МБ каждое.</small></section>');
+  on('buffer',pasteButton);on('choose',()=>$('photo').click());on('openShelf',gallery)
+ }
+ on('paste',mediaMenu);on('image',()=>$('photo').click());
+ $('photo').onchange=e=>{let files=Array.from(e.target.files);e.target.value='';if(files.length)receive({files}).catch(err)};
+ document.onpaste=e=>{
+  if(!canAdd()||(dlg.open&&!$('insertPane'))||!e.clipboardData||e.target?.isContentEditable||/^(TEXTAREA|INPUT)$/.test(e.target?.tagName)&&!['color','file'].includes(e.target.type))return;
+  let pack=attachments(e.clipboardData);e.preventDefault();receive(pack).catch(err)
+ };
+ function dragOver(e){
+  e.preventDefault();
+  const ok=canAdd()&&!dlg.open&&area.contains(e.target);
+  e.dataTransfer.dropEffect=ok?'copy':'none';hint.hidden=!ok
+ }
+ document.ondragover=dragOver;
+ document.ondragleave=e=>{if(!e.relatedTarget||!area.contains(e.relatedTarget))hint.hidden=true};
+ document.ondragend=()=>hint.hidden=true;
+ document.ondrop=e=>{
+  e.preventDefault();hint.hidden=true;
+  if(!canAdd()||dlg.open||!area.contains(e.target))return;
+  let a=local(e);
+  receive(attachments(e.dataTransfer),world(a)).catch(err)
+ };
+ function currentImage(){let a=items.get(sel);return canAdd()&&editable(a)&&a.v?.type==='image'?a:null}
+ on('fix',()=>{
+  let a=currentImage();if(!a)return;
+  apply([entry(a.id,{...a.v,fixed:!a.v.fixed})]);
+  toast(a.v.fixed?'Картинку снова можно двигать':'Закреплено. Пишите поверх картинки, ластик её пропустит.')
+ });
+ on('spot',()=>{
+  let a=currentImage();if(!a)return;let v=a.v;
+  z=clamp(Math.min((w-30)/Math.abs(v.w),(h-130)/Math.abs(v.h)),.01,8);
+  tx=w/2-(v.x+v.w/2)*z;ty=h/2-(v.y+v.h/2)*z;draw()
+ });
+ on('favorite',()=>{
+  let a=currentImage();if(!a||!teacher)return;
+  modal('В мои материалы',field('labelPhoto','Название задания','',80)+'<p class="hint">Эта картинка будет доступна на других ваших досках в этом браузере. Сохраняйте только учебные материалы без личных данных.</p>',async()=>{
+   let name=required('labelPhoto'),v=a.v;
+   await materialStore(libraryOwner,(store,scope)=>store.add({id:scope+':'+crypto.randomUUID(),scope,name,when:Date.now(),src:v.src,w:Math.abs(v.w),h:Math.abs(v.h)}),true);
+   if(!live())return;dlg.close();toast('Сохранено в «Мои материалы»')
+  },'Сохранить картинку')
+ });
+ async function gallery(){
+  if(!teacher||!canAdd())return;
+  let list=await materialStore(libraryOwner,(store,scope)=>store.index('scope').getAll(scope));
+  if(!canAdd())return;
+  list.sort((a,b)=>b.when-a.when);
+  modal('Мои материалы','<p class="hint">Только в этом браузере'+(demo?' · пробная доска':' · этот кабинет')+'. Нажмите на картинку, чтобы добавить её на доску.</p><div id="shelf" class="stack"><input id="queryPhoto" placeholder="Поиск по названию" aria-label="Поиск материала"><div id="resultsPhoto"></div></div>');
+  function refresh(){
+   const out=$('resultsPhoto');out.replaceChildren();
+   const query=$('queryPhoto').value.trim().toLowerCase();
+   for(let a of list.filter(a=>a.name.toLowerCase().includes(query))){
+    let card=document.createElement('div'),image=new Image(),use=document.createElement('button'),remove=document.createElement('button');
+    image.loading='lazy';image.alt='';image.src=a.src;use.type=remove.type='button';
+    use.append(image,document.createTextNode(a.name));use.onclick=()=>{dlg.close();insertPhotos([a])};
+    remove.className='ghost tiny warn';remove.textContent='Убрать';remove.onclick=async()=>{
+     if(!confirm('Убрать из материалов? На досках картинка останется.'))return;
+     try{await materialStore(libraryOwner,(store,scope)=>{if(!a.id.startsWith(scope+':'))throw Error();return store.delete(a.id)},true);list=list.filter(b=>b!==a);if($('resultsPhoto')===out)refresh()}catch{failMedia('Не удалось убрать материал.')}
+    };
+    card.append(use,remove);out.append(card)
+   }
+   if(!out.children.length)out.textContent=list.length?'Ничего не найдено.':'Выберите картинку на доске и нажмите «★ Сохранить». Здесь появится ваша подборка.'
+  }
+  $('queryPhoto').oninput=refresh;refresh()
+ }
+ on('shelfBtn',gallery);
+ on('crop',async()=>{
+  let a=currentImage();if(!a||a.v.fixed)return;let v=a.v,im=new Image();im.src=v.src;await im.decode();
+  if(!canAdd()||a!==currentImage())return;
+  let rect=null,start=null;
+  modal('Обрезать картинку','<p class="hint">Выделите прямоугольником нужную часть задачи. Выделение можно нарисовать заново.</p><div id="cropWrap"><canvas id="cut"></canvas></div>',()=>{
+   if(!canAdd()||items.get(a.id)?.v!==v)throw Error('Картинка уже изменилась.');
+   if(!rect||rect.w<3||rect.h<3)throw Error('Сначала выделите область.');
+   let part=compressPhoto(im,rect.x,rect.y,rect.w,rect.h);
+   apply([entry(a.id,{...v,src:part.src,x:v.x+rect.x/im.width*v.w,y:v.y+rect.y/im.height*v.h,w:v.w*rect.w/im.width,h:v.h*rect.h/im.height})]);dlg.close()
+  },'Оставить выделенное');
+  let cut=$('cut'),ctx=cut.getContext('2d');cut.width=im.width;cut.height=im.height;
+  function pos(e){let b=cut.getBoundingClientRect();return {x:Math.round(clamp((e.clientX-b.left)/b.width,0,1)*im.width),y:Math.round(clamp((e.clientY-b.top)/b.height,0,1)*im.height)}}
+  function preview(e){
+   if(!start)return;let p=pos(e);
+   rect={x:Math.min(p.x,start.x),y:Math.min(p.y,start.y),w:Math.abs(p.x-start.x),h:Math.abs(p.y-start.y)};
+   let {x,y,w,h}=rect;
+   ctx.clearRect(0,0,im.width,im.height);ctx.drawImage(im,0,0);ctx.fillStyle='#13243c99';ctx.fillRect(0,0,im.width,im.height);ctx.clearRect(x,y,w,h);
+   if(w&&h)ctx.drawImage(im,x,y,w,h,x,y,w,h);ctx.strokeStyle='#ff4949';ctx.lineWidth=2*im.width/cut.clientWidth;ctx.strokeRect(x,y,w,h)
+  }
+  ctx.drawImage(im,0,0);
+  cut.onpointerdown=e=>{cut.setPointerCapture(e.pointerId);start=pos(e);preview(e)};
+  cut.onpointermove=preview;cut.onpointerup=e=>{preview(e);start=null};cut.onpointercancel=()=>start=null
+ });
  function sizeShape(o,p){
   let dx=p.x-o.x,dy=p.y-o.y;
   if(Math.hypot(dx,dy)*z<6){dx=124/z;dy=(['rect','ellipse'].includes(o.type)?76:o.type==='hexagon'?107:124)/z}
@@ -288,7 +525,7 @@ async function openBoard(s,demo=false){
   if(space||e.button!==0||tool==='pan'||mode==='view'){drag={pan:a,tx,ty};return}
   if(tool==='text'){writeText(p);return}
   if(tool==='erase'){let target=hit(p);if(target)apply([entry(target.id,null)]);drag={erase:true};return}
-  if(tool==='select'){let target=hit(p);sel=target?.id;drag=target?{move:sel,start:p,o:target.v,orig:target.v}:{pan:a,tx,ty};draw();return}
+  if(tool==='select'){let target=hit(p);sel=target?.id;drag=target&&!target.v.fixed?{move:sel,start:p,o:target.v,orig:target.v}:{pan:a,tx,ty};draw();return}
   let o={type:tool,width:tool==='marker'?width+12:width,color,...p};
   if(['pen','marker'].includes(tool))o.points=[p];else sizeShape(o,p);
   drag={o,start:p};draw()
@@ -342,11 +579,12 @@ async function openBoard(s,demo=false){
  async function showFocus(){let a=center();await call('focus',{board:sheetId,focus:{...a,z,id:crypto.randomUUID()}});toast('Ученик увидит эту область')}
  on('focus',showFocus);
  on('more',()=>{modal('Доска','<div class="stack" style="margin-top:16px">'+
+  (mode!=='view'?button('pasteMenu','＋ Вставить картинку или текст'):'')+
   (teacher&&!demo?button('lesson','Тема и домашнее задание')+button('look','Показать мою область ученику'):'')+
   button('png','Скачать видимую часть PNG')+button('export','Сохранить всю доску JSON')+
   (teacher?button('import','Добавить рисунки из JSON')+button('clear','Очистить доску','warn'):'')+
   (document.fullscreenEnabled?button('full','Полный экран'):'')+'</div><br><small>Пробел и мышь перемещают доску. Два пальца меняют масштаб. Ctrl + Z отменяет действие.</small>');
-  on('lesson',()=>editSheet(s));on('look',async()=>{await showFocus();dlg.close()});
+  on('pasteMenu',mediaMenu);on('lesson',()=>editSheet(s));on('look',async()=>{await showFocus();dlg.close()});
   on('png',()=>{sel=null;paint();cv.toBlob(b=>download(b,'AXIOM.png'));dlg.close()});
   on('export',()=>{exportFile();dlg.close()});on('import',()=>$('json').click());on('full',async()=>{dlg.close();if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen()});
   on('clear',()=>{if(confirm('Убрать все объекты с этой доски?')){apply(objects().map(a=>entry(a.id,null)));dlg.close()}})
@@ -354,7 +592,7 @@ async function openBoard(s,demo=false){
  let timeout,flush;
  function schedule(ms){if(!live()||demo)return;clearTimeout(timeout);timeout=setTimeout(sync,ms)}
  function close(){
-  r.active=false;room=null;clearTimeout(timeout);clearTimeout(flush);observer.disconnect();document.onkeydown=document.onkeyup=document.onpaste=null;window.onbeforeunload=null;if(dlg.open)dlg.close()
+  r.active=false;room=null;clearTimeout(timeout);clearTimeout(flush);observer.disconnect();document.ondragover=document.ondragleave=document.ondragend=document.ondrop=document.onkeydown=document.onkeyup=document.onpaste=null;window.onbeforeunload=null;if(dlg.open)dlg.close()
  }
  async function leave(){
   if(pending.size&&!confirm('Есть несохранённые изменения. Скачать копию и выйти?'))return;
@@ -363,7 +601,7 @@ async function openBoard(s,demo=false){
  on('back',leave);
  window.onbeforeunload=e=>{if(pending.size){e.preventDefault();e.returnValue=''}};
  function access(m){
-  mode=m;let view=m==='view';$('view').hidden=!view;$('tools').hidden=$('palette').hidden=view;if(view){drag=null;history=[];redo=[];pick('pan')}else pick('pen')
+  if(m==='view'&&dlg.open)dlg.close();mode=m;let view=m==='view';$('view').hidden=!view;$('tools').hidden=$('palette').hidden=view;if(view){drag=null;history=[];redo=[];pick('pan')}else pick('pen')
  }
  function merge(a){
   let prev=items.get(a.id);
